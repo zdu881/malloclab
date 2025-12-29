@@ -68,6 +68,9 @@ static char *heap_listp = NULL;
 #define LISTMAX 16
 static void *seg_free_lists[LISTMAX];
 
+/* Limit search work per size class (bounded best-fit) */
+#define BEST_FIT_STEPS 8
+
 /* Free list pointer fields live in the payload area of free blocks */
 #define PTRSIZE ((size_t)sizeof(void *))
 #define MINBLOCK (DSIZE + (2 * PTRSIZE))
@@ -211,6 +214,27 @@ void *mm_realloc(void *ptr, size_t size)
         }
     }
 
+    /* If we're at the heap end, try to extend the heap in-place */
+    if (GET_SIZE(HDRP(nextbp)) == 0 && GET_ALLOC(HDRP(nextbp))) {
+        size_t need = asize - oldsize;
+        /* round up to maintain alignment and extend by an even word count */
+        size_t bytes = DSIZE * ((need + (DSIZE - 1)) / DSIZE);
+        size_t words = (bytes + (WSIZE - 1)) / WSIZE;
+        if (words % 2)
+            words++;
+        bytes = words * WSIZE;
+
+        if (bytes > 0) {
+            if ((long)mem_sbrk((int)bytes) != -1) {
+                size_t newsize = oldsize + bytes;
+                PUT(HDRP(ptr), PACK(newsize, 1));
+                PUT(FTRP(ptr), PACK(newsize, 1));
+                PUT(HDRP(NEXT_BLKP(ptr)), PACK(0, 1));
+                return ptr;
+            }
+        }
+    }
+
     /* Fallback: allocate-copy-free */
     void *newptr = mm_malloc(size);
     if (newptr == NULL)
@@ -284,10 +308,25 @@ static void *find_fit(size_t asize)
     int start = list_index(asize);
     for (int i = start; i < LISTMAX; i++) {
         void *bp;
-        for (bp = seg_free_lists[i]; bp != NULL; bp = SUCC(bp)) {
-            if (asize <= GET_SIZE(HDRP(bp)))
-                return bp;
+        void *best = NULL;
+        size_t best_size = (size_t)-1;
+        int steps = 0;
+
+        for (bp = seg_free_lists[i]; bp != NULL && steps < BEST_FIT_STEPS; bp = SUCC(bp)) {
+            size_t bsize = GET_SIZE(HDRP(bp));
+            if (bsize >= asize) {
+                if (bsize == asize)
+                    return bp;
+                if (bsize < best_size) {
+                    best_size = bsize;
+                    best = bp;
+                }
+            }
+            steps++;
         }
+
+        if (best != NULL)
+            return best;
     }
     return NULL;
 }
